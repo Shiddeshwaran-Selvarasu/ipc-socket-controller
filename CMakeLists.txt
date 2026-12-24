@@ -32,6 +32,7 @@ elseif(NOT CMAKE_BUILD_TYPE STREQUAL "Debug")
 endif()
 add_link_options(-Wl,-z,relro -Wl,-z,now)
 
+# Shared by the broker and the client library.
 add_library(ipc_common STATIC
     src/common/logger.c
     src/common/map.c
@@ -59,7 +60,33 @@ target_link_libraries(ipc_core PUBLIC ipc_common)
 add_executable(ipc_controller src/main.c)
 target_link_libraries(ipc_controller PRIVATE ipc_core)
 
+# Only what ipc_client.h declares is visible outside.
+add_library(ipc_client SHARED src/client/ipc_client.c)
+target_include_directories(ipc_client PUBLIC
+    $<BUILD_INTERFACE:${CMAKE_SOURCE_DIR}/include> $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
+target_link_libraries(ipc_client PRIVATE ipc_common)
+target_compile_options(ipc_client PRIVATE -fvisibility=hidden)
+target_link_options(ipc_client PRIVATE -Wl,--exclude-libs,ALL)
+if(NOT IPC_SANITIZE)
+    target_link_options(ipc_client PRIVATE -Wl,--no-undefined)
+endif()
+set_target_properties(ipc_client PROPERTIES VERSION ${PROJECT_VERSION} SOVERSION ${PROJECT_VERSION_MAJOR})
+
+# The tools carry their own copy, so they run from anywhere.
+add_library(ipc_client_static STATIC src/client/ipc_client.c)
+target_include_directories(ipc_client_static PUBLIC include)
+target_link_libraries(ipc_client_static PUBLIC ipc_common)
+
+add_executable(ipcctl tools/ipcctl.c)
+target_link_libraries(ipcctl PRIVATE ipc_client_static)
+
 # ---------------------------------------------------------------- installation
 
+configure_file(tools/ipc_client.pc.in ipc_client.pc @ONLY)
+
 install(TARGETS ipc_controller RUNTIME DESTINATION ${CMAKE_INSTALL_SBINDIR})
+install(TARGETS ipcctl RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+install(TARGETS ipc_client LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR})
+install(FILES include/ipc_client.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+install(FILES ${CMAKE_BINARY_DIR}/ipc_client.pc DESTINATION ${CMAKE_INSTALL_LIBDIR}/pkgconfig)
 install(FILES config/ipc_controller.conf DESTINATION ${CMAKE_INSTALL_DOCDIR}/examples)
