@@ -1,217 +1,223 @@
 # Architecture
 
-## Overview
+The broker is one process with one thread. Every socket is non-blocking, and one
+`epoll_wait()` per turn drives everything. There are no locks, and nothing beyond
+libc is needed at run time.
 
-IPC Socket Controller is a single-process, single-threaded message broker. All I/O is non-blocking and driven by one `poll()` call per iteration. There are no worker threads, no mutexes, and no external runtime dependencies beyond libc.
+[FLOW.md](FLOW.md) follows single messages through the code. This document
+describes the parts and the rules they rely on.
 
-```
-+--------------------------------------------------------------------+
-|                       ipc_controller (process)                     |
-|                                                                    |
-|  main()                                                            |
-|   |                                                                |
-|   +-- event_loop_init_signals()   (SIGPIPE -> flag, not crash)     |
-|   |                                                                |
-|   +-- ipc_controller_init()       (bind/listen on UNIX socket)     |
-|   |                                                                |
-|   \-- loop forever                                                 |
-|        |                                                           |
-|        +-- ipc_controller_build_pollset()  --> [pfds[], ctx[]]     |
-|        |                                                           |
-|        \-- loop_once(poll -> dispatch)                             |
-|                |                                                   |
-|                +-- POLL_ROLE_SERVER  -> accept() new connection    |
-|                +-- POLL_ROLE_PENDING -> handshake (HELLO/ACK)      |
-|                \-- POLL_ROLE_ACTIVE  -> RX frame -> route/TX flush |
-+--------------------------------------------------------------------+
-```
-
-## Module Dependency Graph
+## Parts
 
 ```
-ipc_controller (binary)
-    +-- ipc_proto.so         <- IPC Controller Module
-    |       +-- ipc_logger.so
-    |       +-- ipc_message.so
-    |       |       \-- ipc_logger.so
-    |       \-- ipc_router.so  <--------------------------+
-    |               +-- ipc_logger.so                     |
-    |               \-- ipc_message.so                    |
-    +-- ipc_eventloop.so                                  |
-    |       \-- ipc_logger.so                             |
-    \-- (ipc_proto also references ipc_router -- circular)|
-                                                          |
-        ipc_proto <---------------------------------------+
-        (circular: resolved at load time via --allow-shlib-undefined)
-
-ipc_storage.so  (standalone -- not linked into the binary yet)
+                       main.c   command line, signals, main loop
+                          |
+  +-----------------------+--------------------------------------------+
+  |  src/ipc                                                           |
+  |    ipc_controller.c   listening socket, handshake, frame dispatch, |
+  |                       journal, shutdown                            |
+  |    session.c          one client: input, output queue, flow control|
+  |    rpc.c              request/reply                                |
+  |    control.c          the methods of $broker                       |
+  |  src/router/router.c  names, subscriptions, groups, retained       |
+  +-----------------------+--------------------------------------------+
+       |              |              |              |
+  core/event_loop  storage/       security/      config/
+  epoll, timers    journal        access rules   settings
+       |
+  +----+---------------------------------------------------------------+
+  |  message/  json, envelope and frames, topic patterns               |
+  |  common/   logger, buffers, hash map, lists                        |
+  +--------------------------------------------------------------------+
 ```
 
-The `ipc_proto` <-> `ipc_router` circular dependency exists because the router needs to walk the `active[]` client table (owned by `ipc_proto`) while the controller needs to call `router_route_message()`. Both `.so` files are built with `-Wl,--allow-shlib-undefined` and the dynamic linker resolves symbols at runtime.
+CMake builds these targets:
 
-## Client Lifecycle
+| Target | |
+|---|---|
+| `ipc_common` | static: `common/` and `message/`, shared by the broker and the client library |
+| `ipc_core` | static: the rest of the broker except `main.c`, so that tests can link it |
+| `ipc_controller` | the broker |
+| `libipc_client.so` | the client library, which exports only what `ipc_client.h` declares |
+| `ipcctl` | the command line tool, linked statically with the client library |
 
-A connecting process goes through two states before it can exchange messages.
+`src/include/controller.h` holds the types that `src/ipc` and `src/router` share.
+Nothing outside of them includes it.
+
+## A turn
+
+`controller_run_once()` does the same steps every time:
+
+1. **Wait** in `epoll_wait()` until a socket is ready or the next timer is due.
+2. **Handle** what is ready. Handlers read frames, change state and put frames into
+   queues. They do not write to sockets and do not close clients.
+3. **Go on** with clients that still had complete frames in their buffer from the
+   last turn.
+4. **Settle**: write the journal, flush every client that has something in its
+   queue, then close the clients that were marked for it, and free them.
+
+Two rules follow from this, and the code depends on them:
+
+- **Only step 4 closes a client.** Everywhere else `session_doom()` marks it. So a
+  loop over subscribers never has one disappear underneath it, even if delivering
+  a message is what makes the client fail.
+- **The journal is written before anything is sent.** When a publisher gets its
+  confirmation, the message is already in the file.
+
+There are three exceptions. The answer to a hello is flushed right away, because it
+has to come first on the wire. A client whose old connection has just died is
+replaced within the handshake of the new one. And when a burst fills a queue within
+one turn, the broker writes the journal and flushes that client early, before it
+considers dropping anything.
+
+A client gets at most 256 frames or 5 ms per turn. What is left waits in its
+buffer for step 3 of the next one, so a client that sends without pause cannot
+starve the others.
+
+## Sessions
 
 ```
-   TCP-style accept()
-         |
-         v
-   +-------------+   send HELLO frame   +--------------+
-   |   PENDING   | -------------------> |    ACTIVE    |
-   |  (max 16)   |                      |   (max 32)   |
-   +-------------+                      +--------------+
-         |                                     |
-   timeout (5 s)                         disconnect / error
-   bad message                                 |
-   capacity full                               v
-         |                              free TX queue
-         v                              close fd
-    close fd
+              accept()
+                 |
+                 v
+          +-------------+   no hello within 5 s, or a bad one
+          |  HANDSHAKE  | ------------------------------------> closed
+          +-------------+
+                 | hello
+                 v
+          +-------------+   disconnect        not durable
+          |   ACTIVE    | --------------------------------------> closed
+          +-------------+                 \
+                 ^                         \  durable
+                 | hello                    v
+                 |                    +-------------+  7 days, or "forget"
+                 +------------------- |   OFFLINE   | ----------------> gone
+                                      +-------------+
 ```
 
-**Pending state** (`pending_client_t`):
-- Holds a 4 KB incoming buffer for the HELLO frame
-- Timestamped at connect; evicted after `IPC_HANDSHAKE_TIMEOUT_MS` (5 000 ms)
-- `add_pending_client` rejects new connections when `pending + active >= MAX_ACTIVE_CLIENTS` (32), keeping the total `pollfd` array bounded at 33 entries
+An offline session is a queue with subscriptions but without a socket. When its
+client comes back, the new session takes over the queue.
 
-**Active state** (`active_client_t`):
-- Carries an 8 KB incoming buffer (double the max frame size, for partial reads)
-- A circular queue of up to 1 000 heap-allocated outbound frames (`queued_message_t`)
-- A `tx_offset` cursor for partial-write resumption
-- `POLLOUT` is added to the fd's event mask only when the TX queue is non-empty
+If too many clients sit in HANDSHAKE, the one that has been silent for longest
+makes room. Connections that never say anything can therefore not lock out others.
 
-## Wire Protocol
+### Output
 
-Every message -- in both directions -- is a **length-prefixed frame**:
+Each session has three queues, one per priority, and a list called `inflight`.
+Frames move from the queues to `inflight` right before they are written, up to 64
+of them or 64 KiB. Until then a frame can still expire, be dropped, or be
+overtaken by one with a higher priority. After that its place on the wire is fixed.
 
-```
-Offset  Size  Description
-------  ----  ----------------------------------
-0       4     Payload length (uint32, little-endian)
-4       N     JSON payload (N = value from header)
-```
+A frame is one allocation with a reference count (`msg_t`). A message for a
+thousand subscribers is stored once. Durable clients are the exception: each of
+their frames carries a number of its own, so they get a copy at the last moment.
 
-The 4-byte header and the payload may arrive in separate `read()` calls. `extract_single_frame()` (pending) and `process_client_rx_buffer()` (active) implement the reassembly loop. Writes use `writev()` scatter-gather and track a `tx_offset` so partial sends are resumed on the next `POLLOUT` event.
+Every queue is bounded in messages, bytes and file descriptors, and all together in
+bytes. What happens at the limit is up to the client (`make_room()`). With `block`
+the message is still accepted, but `session_wait_for()` stops reading from the
+sender until the receiver has worked off half of its queue. Then the socket of the
+sender fills up and it has to wait, just as with a pipe.
+
+### Input
+
+Data is read into one buffer per client that grows as needed and is given back
+when idle. `session_process()` cuts it into frames. Descriptors arrive together
+with the first byte of a frame and wait in `rx_fds` until the frame that announces
+them has been read.
+
+## Messages
+
+`envelope_parse()` checks that a frame is valid JSON and notes where the values of
+the fields known to the broker start and end. Nothing is copied or decoded. The
+payload in particular is only checked, never interpreted.
+
+`envelope_rewrite()` produces what the receiver gets, by cutting some fields out of
+the text and appending others. This is how `from` becomes trustworthy: whatever the
+sender claimed is removed, and the name from its handshake is added.
 
 ## Routing
 
-`router_route_message(src_fd, payload, len)` dispatches a received frame to zero or more active clients.
+The router has four hash maps:
 
-### Decision logic
-
-```
-Incoming frame
-      |
-      +-- has "target" field?
-      |       |
-      |       +-- match service_type of any active client?  -> enqueue to all
-      |       \-- match instance_name of any active client? -> enqueue to first, stop
-      |
-      \-- has "topic" field?
-              |
-              \-- for each active client, check subscriptions_list[]
-                      topic_match(subscription, topic)
-                          +-- exact match
-                          \-- prefix wildcard: "alerts.*" matches "alerts.critical"
-                                              (everything after '*' is ignored)
-```
-
-The sender (identified by `src_fd`) is always excluded from routing.
-
-### Subscription wildcards
-
-`topic_match(sub, topic)` checks:
-1. Exact string equality
-2. If `sub` contains `*`, the prefix before `*` must match the start of `topic`
-
-Example: subscription `"sensor.*"` matches `"sensor.temp"`, `"sensor.humidity"`, but not `"actuator.fan"`.
-
-## Message Format
-
-Messages are JSON objects. The set of recognised fields:
-
-| Field | Used in | Description |
+| Map | From | To |
 |---|---|---|
-| `type` | HELLO | `"hello"` during handshake |
-| `service` | HELLO | Service class name (e.g. `"sensor_service"`) |
-| `instance` | HELLO | Unique instance name (e.g. `"sensor_001"`) |
-| `subscriptions` | HELLO | JSON array of topic patterns to subscribe to |
-| `target` | DATA | Route to all clients of this service, or uniquely to this instance |
-| `topic` | DATA | Publish to all clients subscribed to a matching pattern |
-| `payload` | DATA | Application-defined body (any JSON value) |
-| `source` | DATA | Sender identifier (set by the client, not validated) |
-| `uid` | DATA | Message ID (set by the client, not validated) |
-| `priority` | DATA | Application-defined priority string |
-| `timestamp` | DATA | Application-defined timestamp string |
-| `version` | DATA | Protocol version string |
+| `instances` | instance name | session |
+| `services` | service name | list of sessions |
+| `topics` | pattern | subscribers and groups |
+| `retained` | topic | last retained message |
 
-Parsing uses **JSMN** (embedded in `src/include/jsmn.h`), a zero-allocation stream tokenizer. `extract_json_value()` performs a single linear scan over the token array; it does not build a DOM.
+A publish looks up its topic in `topics`, which finds all exact subscriptions in one
+step, and then compares it with every pattern that has a wildcard. The matcher takes
+time in proportion to the length of the text, whatever the pattern looks like.
 
-## Event Loop
+`mark` makes sure that a client with several matching patterns gets one copy: each
+publish has a number, and a session remembers the last one that reached it.
 
-`loop_once()` performs one iteration of the poll/dispatch cycle:
+Services and groups are lists. Whoever gets a message moves to the end, which makes
+them take turns.
 
-```c
-poll(pfds, nfds, timeout_ms)
-  -> for each ready fd:
-       ipc_handle_fd_events(pfd, ctx)
-         -> switch(ctx->role):
-             SERVER  -> accept() -> add_pending_client()
-             PENDING -> read frame -> validate HELLO -> move_pending_to_active()
-             ACTIVE  -> POLLIN:  read -> process_client_rx_buffer() -> router_route_message()
-                        POLLOUT: flush_client_tx()
-  -> check_and_log_sigpipe()
-```
+## Request/reply
 
-`main()` rebuilds the `pollfd` array on every iteration via `ipc_controller_build_pollset()`. This keeps the poll set consistent when clients are added or removed during dispatch without requiring dynamic fd-set management.
+The broker gives every request a number of its own and remembers who asked, who was
+asked and what id the caller had chosen. Because of that two callers can use the
+same id, only the client that was asked can answer, and the caller hears from the
+broker if that client disconnects or takes too long.
 
-## Storage Module
+## Journal
 
-`src/storage/` contains a **slotted-page allocator** (`libipc_storage.so`) that is built but not yet wired into the main binary. It stores variable-length JSON blobs in 4 KB pages using a standard slot-directory layout:
+With a `state_dir`, everything that has to survive is appended to one file:
 
 ```
-Page (4096 bytes)
-+--------------+------------------------------------------+
-|  PageHeader  |              data[]                      |
-|  slot_count  |  <- free space ->   [blob N] ... [blob 1]|
-|  free_ptr    |                                          |
-+--------------+------------------------------------------+
-              Slots grow forward; blobs packed backward.
-              free_ptr points at the next available byte.
+file    "IPCJ" 1 0 0 0, then records
+record  length, CRC-32, type, key length, flags, id, expiry, key, body
 ```
 
-API: `page_init()`, `add_json_to_page()`, `get_json_from_page()`.
+| Record | |
+|---|---|
+| `RETAIN`, `UNRETAIN` | a retained message is set or cleared |
+| `SESSION`, `FORGET` | a durable client with its owner, groups and subscriptions, or its end |
+| `PUSH`, `POP` | a message enters the queue of a durable client, or leaves it for good |
 
-## Capacity and Limits
+At startup the journal is read from the beginning. If the last record is incomplete
+or its checksum is wrong, the file is cut off there. Once the file is larger than
+1 MiB and twice its size after the last cleanup, the current state is written to a
+new file that replaces it.
 
-| Constant | Value | Where defined |
-|---|---|---|
-| `IPC_SOCKET_PATH` | `/run/ipc_controller.sock` | `ipc_protocol.h` |
-| `IPC_MAX_MSG_LEN` | 4096 | `ipc_protocol.h` |
-| `MAX_ACTIVE_CLIENTS` | 32 | `ipc_protocol.h` |
-| `MAX_PENDING_CLIENTS` | 16 | `ipc_protocol.h` |
-| `MAX_POLL_FDS` | 33 (1 + 32) | `ipc_protocol.h` |
-| `MAX_SUBSCRIPTIONS_PER_CLIENT` | 20 | `ipc_protocol.h` |
-| `MAX_MESSAGES_QUEUED_PER_CLIENT` | 1000 | `ipc_protocol.h` |
-| `IPC_HANDSHAKE_TIMEOUT_MS` | 5000 | `ipc_protocol.h` |
-| `STANDARD_WORD_SIZE` | 64 | `ipc_protocol.h` |
-| `PAGE_SIZE` (storage) | 4096 | `storage.h` |
+If the disk is full, the broker says so in the log and carries on. New messages are
+then delivered but not kept.
 
-All limits are compile-time constants; changing them requires only a rebuild.
+A lock on the directory prevents two brokers from using it. A second lock next to
+the socket does the same for the socket.
 
-## Shared Library Layout
+## Client library
 
-```
-build/exports/
-+-- ipc_controller              <- RPATH: $ORIGIN/lib
-\-- lib/
-    +-- libipc_logger.so        <- no deps
-    +-- libipc_message.so       <- ipc_logger
-    +-- libipc_eventloop.so     <- ipc_logger
-    +-- libipc_router.so        <- ipc_logger, ipc_message  (undefined: active[])
-    +-- libipc_proto.so         <- ipc_logger, ipc_message, ipc_router
-    \-- libipc_storage.so       <- no deps
-```
+`src/client/ipc_client.c` works without threads. Callbacks run inside
+`ipc_dispatch()`. A call that waits for an answer keeps reading in the meantime and
+puts other frames aside for the next `ipc_dispatch()`. Sending does the same when
+the socket is full, otherwise two clients that both send a lot could wait for each
+other.
 
-Each library's RPATH is set to `$ORIGIN` so the dynamic linker finds sibling `.so` files without requiring an install step or `LD_LIBRARY_PATH`.
+With `reconnect` the library connects again after a loss, with pauses that grow from
+50 ms to 2 s, and subscribes to everything again. Requests that were open fail with
+`IPC_ERR_DISCONNECTED`, since nobody can know whether they were carried out.
+
+## Security
+
+- The kernel provides the user, group and process of a client (`SO_PEERCRED`). A
+  client can only choose its names, and the `connect` rules say who may use which.
+- Rules are checked per message, for wildcard subscriptions too. `#` does not reveal
+  a topic that the client may not see.
+- The first rule that matches decides. Administration is for root and the user of
+  the broker unless a rule says otherwise.
+- Messages of a durable client that is away are checked against the user and groups
+  it had when it was last connected.
+
+## Tests
+
+| | |
+|---|---|
+| `tests/unit` | the building blocks: JSON, topics, map, timers, journal, rules |
+| `tests/integration` | start the real broker and talk to it frame by frame |
+| `tests/client` | the C library |
+| `tests/fuzz` | JSON parser, envelopes, topic matcher against a simple reference, and the whole broker with several clients |
+| `tests/bench` | latency and throughput |

@@ -20,6 +20,7 @@
     --pkt-topic: #c084fc;
     --pkt-hello: #fbbf24;
     --pkt-ack: #4ade80;
+    --pkt-call: #fb923c;
   }
 
   * { box-sizing: border-box; }
@@ -66,7 +67,7 @@
     background: var(--panel);
     border: 1px solid var(--line);
     border-radius: 10px;
-    height: 600px;
+    height: 520px;
     overflow: hidden;
   }
 
@@ -77,7 +78,6 @@
     top: 50%;
     transform: translate(-50%, -50%);
     width: 420px;
-    height: 460px;
     background: var(--panel-2);
     border: 1px solid #2a3a64;
     border-radius: 12px;
@@ -194,8 +194,8 @@
   .client-state.active  { background: #133326; color: var(--ok); }
 
   .client.c1 { left: 24px;  top: 40px;  }
-  .client.c2 { left: 24px;  top: 410px; }
-  .client.c3 { right: 24px; top: 220px; }
+  .client.c2 { left: 24px;  top: 330px; }
+  .client.c3 { right: 24px; top: 200px; }
 
   /* Animated frame packets */
   .pkt {
@@ -222,7 +222,7 @@
   .pkt.ack     { background: var(--pkt-ack); }
   .pkt.target  { background: var(--pkt-target); color: #04263a;}
   .pkt.topic   { background: var(--pkt-topic); color: #220f3a;}
-  .pkt.error   { background: var(--pkt-err); }
+  .pkt.call    { background: var(--pkt-call); color: #3a1a04;}
 
   /* Right column */
   .panel {
@@ -388,7 +388,7 @@
 
 <header>
   <h1>IPC Socket Controller — Live Flow</h1>
-  <div class="sub">An animated walkthrough of a real Unix-domain socket message broker. Each frame you see corresponds to a function call in the C source.</div>
+  <div class="sub">What happens to a message inside the broker, step by step. The names in the log are functions in the C source.</div>
 </header>
 
 <div class="stage">
@@ -397,7 +397,7 @@
   <div>
     <div class="narration" id="narration">
       <div class="step-title" id="stepTitle">Press <b>Play</b> to begin</div>
-      <div class="step-body" id="stepBody">This visualization walks you through the lifetime of a message — from the moment a client connects, through the handshake, through routing logic, all the way to delivery. Choose a scenario on the right.</div>
+      <div class="step-body" id="stepBody">Three clients connect, send each other messages in every way the broker knows, read too slowly, and go away for a while. Choose a single scenario on the right, or watch them all.</div>
       <div class="step-code" id="stepCode" style="display:none;"></div>
     </div>
 
@@ -432,24 +432,24 @@
         <span class="label">ipc_controller (process)</span>
 
         <div class="ctrl-row" id="row-poll">
-          <b>poll()</b>
-          <span id="poll-state">idle (5s timeout)</span>
+          <b>epoll_wait()</b>
+          <span id="poll-state">waiting</span>
         </div>
 
         <div class="ctrl-row" id="row-server">
-          <b>server_fd</b>
-          <span>listen() on /run/ipc_controller.sock</span>
+          <b>listener</b>
+          <span>/run/ipc_controller.sock</span>
         </div>
 
         <div class="ctrl-row" id="row-pending">
-          <b>pending[16]</b>
-          <span id="pending-count">0 pending</span>
+          <b>handshake</b>
+          <span id="pending-count">0 clients</span>
           <div class="pending-array" id="pending-array"></div>
         </div>
 
         <div class="ctrl-row" id="row-active">
-          <b>active[32]</b>
-          <span id="active-count">0 active</span>
+          <b>sessions</b>
+          <span id="active-count">0 clients</span>
           <div class="active-array" id="active-array"></div>
         </div>
 
@@ -458,13 +458,18 @@
           <span id="router-state">idle</span>
         </div>
 
-        <div class="ctrl-row" id="row-jsmn">
-          <b>JSMN parser</b>
-          <span id="jsmn-state">idle (zero-alloc tokenizer)</span>
+        <div class="ctrl-row" id="row-parser">
+          <b>parser</b>
+          <span id="parser-state">idle</span>
+        </div>
+
+        <div class="ctrl-row" id="row-journal">
+          <b>journal</b>
+          <span id="journal-state">idle</span>
         </div>
 
         <div class="ctrl-row" id="row-tx">
-          <b>TX flush</b>
+          <b>flush</b>
           <span id="tx-state">idle</span>
         </div>
       </div>
@@ -473,11 +478,12 @@
     </div>
 
     <div class="legend" style="margin-top:10px;">
-      <span><i style="background:var(--pkt-hello)"></i> HELLO frame</span>
-      <span><i style="background:var(--pkt-ack)"></i> ACK / OK</span>
-      <span><i style="background:var(--pkt-target)"></i> target-routed</span>
-      <span><i style="background:var(--pkt-topic)"></i> topic-routed</span>
-      <span><i style="background:var(--err)"></i> error / drop</span>
+      <span><i style="background:var(--pkt-hello)"></i> hello</span>
+      <span><i style="background:var(--pkt-ack)"></i> answer, ack</span>
+      <span><i style="background:var(--pkt-target)"></i> send</span>
+      <span><i style="background:var(--pkt-topic)"></i> publish</span>
+      <span><i style="background:var(--pkt-call)"></i> request, reply</span>
+      <span><i style="background:var(--err)"></i> dropped</span>
     </div>
   </div>
 
@@ -486,10 +492,14 @@
     <div class="panel">
       <h3>Demo</h3>
       <ul class="scenario-list" id="scenarios">
-        <li data-id="full" class="running">
-          <b>Full demo</b>
-          <small>Connect 3 clients → handshakes → target routing (service + instance) → topic pub/sub → TX queue full / tail-drop</small>
-        </li>
+        <li data-id="full" class="running"><b>All of them</b></li>
+        <li data-id="connect"><b>1. Handshake</b><small>Two clients connect and say hello</small></li>
+        <li data-id="service"><b>2. Send to a service</b><small>Every instance of it gets the message</small></li>
+        <li data-id="instance"><b>3. Send to an instance</b><small>Exactly one client gets it</small></li>
+        <li data-id="topic"><b>4. Publish</b><small>Whoever has subscribed to the topic gets it</small></li>
+        <li data-id="call"><b>5. Request and reply</b><small>One answer to every request</small></li>
+        <li data-id="full-queue"><b>6. A slow receiver</b><small>What happens when its queue is full</small></li>
+        <li data-id="durable"><b>7. A durable client</b><small>Messages wait until it is back</small></li>
       </ul>
     </div>
 
@@ -508,40 +518,31 @@
     </div>
 
     <div class="panel" style="margin-top:14px;">
-      <h3>Controller log (LOG_INFO / LOG_DEBUG)</h3>
+      <h3>What the broker does</h3>
       <div class="log" id="log"></div>
     </div>
   </div>
 </div>
 
 <footer>
-  Animation models the actual code paths in <code>src/ipc/ipc_controller.c</code>, <code>src/router/router.c</code>, <code>src/core/event_loop.c</code>, and <code>src/message/message.c</code>. See <code>FLOW.md</code> for the line-by-line narrative.
+  <code>FLOW.md</code> tells the same story in words, with more detail.
 </footer>
 
 <script>
 /*
- * ─────────────────────────────────────────────────────────────────────────
- *  Discrete-event simulation of the IPC controller.
- *  The simulator's data model mirrors the C structs:
- *     - pending[]  (max 16)
- *     - active[]   (max 32) with circular TX queue
- *  Each scenario is a list of {kind, payload, narrate} steps that the
- *  player consumes at user-controlled speed.
- *
- *  Timing is not real wall-clock; the speed slider scales every duration.
- * ─────────────────────────────────────────────────────────────────────────
+ * A simulation of the broker. Nothing here is measured: the speed slider scales
+ * every duration, and the slots are only drawn. The broker has no fixed arrays.
  */
 
-const MAX_PENDING = 16;
-const MAX_ACTIVE  = 32;
+const MAX_PENDING = 12;    // slots drawn
+const MAX_ACTIVE  = 12;
 const QUEUE_BAR_MAX = 8;   // cosmetic max for the queue bar (full = saturated)
 
 // ── State ─────────────────────────────────────────────────────────────────
 let state = freshState();
 let speed = 1.0;
-let runningCancel = null;     // cancellation token
+let run = 0;                  // counts the scenarios started so far
 let isPaused = false;
-let resumeResolve = null;
 
 function freshState() {
   return {
@@ -597,20 +598,20 @@ function rebuildSlots() {
     if (state.pending[i]) { s.classList.add('filled','pending'); pcount++; s.title = `fd=${state.pending[i].fd}`; }
     pa.appendChild(s);
   }
-  $('pending-count').textContent = `${pcount} pending`;
+  $('pending-count').textContent = `${pcount} client${pcount === 1 ? '' : 's'}`;
 
-  // active (showing first 12 slots cosmetically)
+  // active
   const aa = $('active-array');
   aa.innerHTML = '';
   let acount = 0;
-  for (let i = 0; i < 12; i++) {
+  for (let i = 0; i < MAX_ACTIVE; i++) {
     const s = document.createElement('div');
     s.className = 'slot';
     if (state.active[i]) { s.classList.add('filled','active'); s.title = `fd=${state.active[i].fd} (${state.active[i].instance})`; }
     aa.appendChild(s);
   }
   for (let i = 0; i < MAX_ACTIVE; i++) if (state.active[i]) acount++;
-  $('active-count').textContent = `${acount} active`;
+  $('active-count').textContent = `${acount} client${acount === 1 ? '' : 's'}`;
 }
 
 function setClientUI(cid, opts) {
@@ -641,9 +642,10 @@ function redrawWires() {
     const stateName = state.clientStates[cid];
     if (stateName === 'disconnected') continue;
     const cli = $('client-' + cid).getBoundingClientRect();
-    const sx = (cli.right + cli.left)/2 - sceneRect.left;
+    const onTheLeft = cli.right < ctrl.left;
+    const sx = (onTheLeft ? cli.right : cli.left) - sceneRect.left;
     const sy = (cli.top + cli.bottom)/2 - sceneRect.top;
-    const tx = ctrl.left - sceneRect.left + (sx > ctrl.right - sceneRect.left ? ctrl.width : 0);
+    const tx = (onTheLeft ? ctrl.left : ctrl.right) - sceneRect.left;
     const ty = sy;
     const line = document.createElementNS('http://www.w3.org/2000/svg', 'line');
     line.setAttribute('x1', sx); line.setAttribute('y1', sy);
@@ -721,302 +723,283 @@ async function animatePacket(fromCid, toCid, kind, label, dir) {
 }
 
 // ── Pause-aware sleep ────────────────────────────────────────────────────
+
+// Whatever is still waiting when the next scenario starts never wakes up again.
 function wait(ms) {
+  const mine = run;
   return new Promise(resolve => {
-    const start = performance.now();
-    function tick() {
-      if (runningCancel && runningCancel.cancelled) { resolve(); return; }
-      if (isPaused) {
-        new Promise(r => { resumeResolve = r; }).then(() => {
-          setTimeout(tick, 0);
-        });
-        return;
-      }
-      const elapsed = performance.now() - start;
-      if (elapsed >= ms) resolve();
+    let left = ms;
+    let last = performance.now();
+    function tick(now) {
+      if (mine !== run) return;
+      if (!isPaused) left -= Math.max(0, now - last);
+      last = now;
+      if (left <= 0) resolve();
       else requestAnimationFrame(tick);
     }
-    tick();
+    requestAnimationFrame(tick);
   });
 }
 
-// ── Simulation primitives that mirror the C code ─────────────────────────
+// ── What the broker does ─────────────────────────────────────────────────
 
-// Equivalent of accept() + add_pending_client()
-async function simAccept(cid, fd) {
-  fireRow('row-poll'); fireRow('row-server');
-  setRowText('row-poll', `POLLIN on server_fd → accept()`);
-  log(`accept() returned fd=${fd}  [ipc_controller.c:377]`, 'info');
-  await wait(400/speed);
+const EMPTY_META = 'service: <i>—</i><br>instance: <i>—</i><br>subs: <i>—</i>';
+const FDS = { 1: 7, 2: 8, 3: 9 };
 
-  fireRow('row-pending');
-  // place in pending[]
-  for (let i = 0; i < MAX_PENDING; i++) {
-    if (!state.pending[i]) { state.pending[i] = { fd, cid, ts: Date.now() }; break; }
-  }
+const session = cid => state.active.find(x => x && x.cid === cid);
+const cidName = cid => ['', 'A', 'B', 'C'][cid];
+const step = async (row, text, ms = 380) => { fireRow(row); setRowText(row, text); await wait(ms / speed); };
+const rest = (...rows) => rows.forEach(r => setRowText(r, r === 'row-poll' ? 'waiting' : 'idle'));
+
+async function connect(cid) {
+  await step('row-poll', 'the listening socket is readable');
+  fireRow('row-server');
+  log(`accept4() gives fd ${FDS[cid]}  on_connection()`, 'info');
+  state.pending[state.pending.indexOf(null)] = { fd: FDS[cid], cid };
   state.clientStates[cid] = 'pending';
-  setClientUI(cid, { dom: 'pending', tag: 'pending', label: 'PENDING' });
+  setClientUI(cid, { dom: 'pending', tag: 'pending', label: 'HANDSHAKE' });
+  fireRow('row-pending');
   rebuildSlots();
   redrawWires();
-  log(`add_pending_client(fd=${fd}) → slot allocated  [ipc_controller.c:122]`, 'info');
-  setRowText('row-poll', `idle (5s timeout)`);
+  log(`the kernel says who it is, 5 s to say hello  session_new()`, 'muted');
+  rest('row-poll');
+  await wait(500 / speed);
 }
 
-// Equivalent of HELLO frame send + interview_handle_fd_events
-async function simHandshake(cid, fd, service, instance, subs) {
-  narrate(
-    `Step: Handshake (HELLO → ACK)`,
-    `Client <b>${cidName(cid)}</b> sends a length-prefixed HELLO frame announcing its <code>service</code>, <code>instance</code>, and <code>subscriptions</code>. The controller validates and promotes it from <i>pending</i> to <i>active</i>.`,
-    `extract_single_frame() → get_message_type() → str_to_array(subscriptions) → move_pending_client_to_active()`
-  );
+async function receive(cid, kind, label) {
+  await animatePacket(cid, null, kind, label, 'in');
+  await step('row-poll', `fd ${FDS[cid]} is readable`, 200);
+  log(`a complete frame from fd ${FDS[cid]}  session_read(), session_process()`, 'info');
+  await step('row-parser', 'valid JSON, fields found');
+  log(`checked, nothing copied  envelope_parse()`, 'muted');
+  rest('row-parser');
+}
 
-  // animate HELLO from client to controller
-  await animatePacket(cid, null, 'hello', 'HELLO', 'in');
-  fireRow('row-poll');
-  setRowText('row-poll', `POLLIN on pending fd=${fd}`);
-  log(`RX HELLO from fd=${fd}  [ipc_controller.c:401]`, 'info');
-  await wait(200/speed);
+async function hello(cid, service, instance, subs, durable = false) {
+  await receive(cid, 'hello', 'hello');
+  await step('row-router', `is "${instance}" free and allowed?`);
+  log(`name and options are fine  admit()`, 'muted');
+  for (const sub of subs) log(`subscribed to ${sub}  router_subscribe()`, 'muted');
+  rest('row-router');
 
-  fireRow('row-jsmn');
-  setRowText('row-jsmn', `jsmn_parse — extracting "type", "service", ...`);
-  await wait(450/speed);
-  log(`extract_json_value("type") → "hello"  [message.c:13]`, 'muted');
-  log(`extract_json_value("service") → "${service}"`, 'muted');
-  log(`extract_json_value("instance") → "${instance}"`, 'muted');
-  log(`str_to_array(subscriptions) → [${subs.map(s=>'"'+s+'"').join(', ')}]`, 'muted');
-  setRowText('row-jsmn', `idle (zero-alloc tokenizer)`);
-
-  // promote
-  fireRow('row-active');
-  for (let i = 0; i < MAX_PENDING; i++) {
-    if (state.pending[i] && state.pending[i].fd === fd) {
-      state.pending[i] = null; break;
-    }
-  }
-  for (let i = 0; i < MAX_ACTIVE; i++) {
-    if (!state.active[i]) {
-      state.active[i] = { fd, cid, service, instance, subs, queue: 0 };
-      break;
-    }
-  }
+  const old = session(cid);
+  state.pending[state.pending.findIndex(x => x && x.cid === cid)] = null;
+  if (old) state.active[state.active.indexOf(old)] = null;
+  state.active[state.active.indexOf(null)] = { fd: FDS[cid], cid, service, instance, subs, durable, queue: old ? old.queue : 0 };
   state.clientStates[cid] = 'active';
   setClientUI(cid, {
-    dom: 'active',
-    tag: 'active',
-    label: 'ACTIVE',
+    dom: 'active', tag: 'active', label: durable ? 'ACTIVE, DURABLE' : 'ACTIVE',
     meta: `service: <i>${service}</i><br>instance: <i>${instance}</i><br>subs: <i>${subs.length ? subs.join(', ') : '—'}</i>`
   });
+  fireRow('row-active');
   rebuildSlots();
   redrawWires();
-  log(`move_pending_client_to_active(fd=${fd}) ✓  [ipc_controller.c:164]`, 'ok');
-  await wait(350/speed);
-
-  // ACK back
-  await animatePacket(null, cid, 'ack', 'ACK', 'out');
-  log(`TX hello-ack to fd=${fd}  [message.c:114]`, 'ok');
-  setRowText('row-poll', `idle (5s timeout)`);
+  log(`${instance} joined  on_hello()`, 'ok');
+  await animatePacket(null, cid, 'ack', 'ok', 'out');
+  rest('row-poll');
 }
 
-// Equivalent of router_route_message + enqueue_message + flush_client_tx
-async function simRoute(srcCid, msgKind, msgLabel, recipients, narration) {
-  if (narration) narrate(narration.title, narration.body, narration.code);
-
-  // RX
-  await animatePacket(srcCid, null, msgKind, msgLabel, 'in');
-  fireRow('row-poll');
-  const srcFd = activeFdOf(srcCid);
-  setRowText('row-poll', `POLLIN on active fd=${srcFd}`);
-  log(`RX frame from fd=${srcFd}  [ipc_controller.c:476]`, 'info');
-  await wait(220/speed);
-
-  // process_client_rx_buffer / extract length / parse
-  fireRow('row-jsmn');
-  setRowText('row-jsmn', `process_client_rx_buffer → router_route_message`);
-  await wait(420/speed);
-  setRowText('row-jsmn', `idle (zero-alloc tokenizer)`);
-
-  // routing
-  fireRow('row-router');
-  setRowText('row-router', `routing ${msgLabel} → ${recipients.length} recipient(s)`);
-  log(`router_route_message(src_fd=${srcFd}, ${msgKind})  [router.c:56]`, 'info');
-  await wait(380/speed);
-
-  // enqueue per recipient
-  for (const r of recipients) {
+// Puts a frame into the queues of the receivers. Returns those that took it.
+async function enqueue(receivers) {
+  const taken = [];
+  for (const [cid, why] of receivers) {
+    const s = session(cid);
     fireRow('row-active');
-    const slot = state.active.find(x => x && x.cid === r.cid);
-    if (!slot) continue;
-    if (slot.queue >= QUEUE_BAR_MAX && r.willDrop !== false) {
-      log(`enqueue dropped (queue full) fd=${slot.fd}  [router.c:36]`, 'err');
-      setRowText('row-router', `queue full → drop fd=${slot.fd}`);
-      await wait(220/speed);
+    if (s.queue >= QUEUE_BAR_MAX) {
+      log(`queue of ${s.instance} is full, its policy is drop_new: dropped  make_room()`, 'err');
+      await wait(300 / speed);
       continue;
     }
-    slot.queue++;
-    setQueueBar(r.cid, slot.queue);
-    log(`enqueue_message → fd=${slot.fd} (${r.matchReason})  [router.c:31]`, 'ok');
-    await wait(180/speed);
+    setQueueBar(cid, ++s.queue);
+    log(`queued for ${s.instance}, ${why}  session_send()`, 'ok');
+    taken.push(cid);
+    await wait(200 / speed);
   }
-  setRowText('row-router', `idle`);
-
-  // flush per recipient (POLLOUT)
-  for (const r of recipients) {
-    const slot = state.active.find(x => x && x.cid === r.cid);
-    if (!slot || slot.queue === 0) continue;
-    fireRow('row-tx');
-    setRowText('row-tx', `flush_client_tx(fd=${slot.fd})`);
-    await animatePacket(null, r.cid, msgKind, msgLabel, 'out');
-    slot.queue = Math.max(0, slot.queue - 1);
-    setQueueBar(r.cid, slot.queue);
-    log(`writev() flushed frame to fd=${slot.fd}  [ipc_controller.c:340]`, 'ok');
-    await wait(150/speed);
-  }
-  setRowText('row-tx', `idle`);
-  setRowText('row-poll', `idle (5s timeout)`);
+  return taken;
 }
 
-function cidName(cid) { return ['','A','B','C'][cid]; }
-function activeFdOf(cid) { const a = state.active.find(x => x && x.cid === cid); return a ? a.fd : -1; }
-
-// Disconnect / handshake-timeout cleanup
-async function simDisconnect(cid, reason='client closed') {
-  const fd = activeFdOf(cid) || pendingFdOf(cid);
-  if (fd < 0) return;
-  log(`fd=${fd}: ${reason}`, 'warn');
-
-  for (let i = 0; i < MAX_ACTIVE; i++) {
-    if (state.active[i] && state.active[i].cid === cid) {
-      state.active[i] = null;
-      log(`remove_active_client(fd=${fd})  [ipc_controller.c:101]`, 'warn');
-    }
-  }
-  for (let i = 0; i < MAX_PENDING; i++) {
-    if (state.pending[i] && state.pending[i].cid === cid) {
-      state.pending[i] = null;
-      log(`remove_pending_client(fd=${fd})  [ipc_controller.c:150]`, 'warn');
-    }
-  }
-  state.clientStates[cid] = 'disconnected';
-  setClientUI(cid, { dom: 'disconnected', tag: 'idle', label: 'DISCONNECTED', meta: 'service: <i>—</i><br>instance: <i>—</i><br>subs: <i>—</i>' });
-  setQueueBar(cid, 0);
-  rebuildSlots();
-  redrawWires();
+async function flush(cid, kind, label) {
+  const s = session(cid);
+  await step('row-tx', `writing to ${s.instance}`, 150);
+  await animatePacket(null, cid, kind, label, 'out');
+  s.queue = Math.max(0, s.queue - 1);
+  setQueueBar(cid, s.queue);
+  log(`sent to ${s.instance}  session_flush()`, 'ok');
+  rest('row-tx');
 }
-function pendingFdOf(cid) { const p = state.pending.find(x => x && x.cid === cid); return p ? p.fd : -1; }
+
+async function route(from, kind, label, how, receivers) {
+  await receive(from, kind, label);
+  await step('row-router', how);
+  log(`${how}  ${kind === 'topic' ? 'router_publish()' : 'router_send()'}`, 'info');
+  const taken = await enqueue(receivers);
+  rest('row-router');
+  for (const cid of taken) await flush(cid, kind, label);
+  rest('row-poll');
+}
 
 // ── Scenarios ────────────────────────────────────────────────────────────
 
-async function scenarioConnect() {
-  narrate(
-    `Scenario 1 — Connect &amp; Handshake`,
-    `Two clients (<b>A</b>: a sensor, <b>B</b>: a dashboard) make TCP-style connections to the Unix socket. Each must send a HELLO frame within <b>5 seconds</b> or it is evicted.`,
-    `event_loop.c:loop_once → ipc_controller.c:ipc_handle_fd_events`
-  );
+const PEOPLE = {
+  1: ['sensor_service', 'sensor_001', ['config.update', 'alerts.*']],
+  2: ['dashboard', 'dash_main', ['sensor.*', 'alerts.*']],
+  3: ['sensor_service', 'sensor_002', ['config.update']],
+};
 
-  await simAccept(1, 4);
-  await wait(700/speed);
-  await simHandshake(1, 4, 'sensor_service', 'sensor_001', ['config.update', 'alerts.*']);
-  await wait(800/speed);
-
-  await simAccept(2, 5);
-  await wait(700/speed);
-  await simHandshake(2, 5, 'dashboard', 'dash_main', ['sensor.*', 'alerts.*']);
+// Connects whoever is missing, without telling the whole story again.
+async function present(...cids) {
+  for (const cid of cids) {
+    if (state.clientStates[cid] === 'active') continue;
+    await connect(cid);
+    await hello(cid, ...PEOPLE[cid]);
+  }
 }
 
-async function scenarioTarget() {
+async function scenarioConnect() {
   narrate(
-    `Scenario 2 — Target routing (broadcast by service)`,
-    `Client <b>B</b> publishes a frame with <code>"target":"sensor_service"</code>. The router walks <code>active[]</code> and enqueues the frame to every client whose <code>service_type</code> matches.`,
-    `router.c:80 — strcmp(target.value, c->service_type)`
+    `1. Handshake`,
+    `<b>A</b> is a sensor, <b>B</b> a dashboard. Both connect and say <code>hello</code> with their names and the topics they want. A client that says nothing for 5 seconds is disconnected.`,
+    `on_connection() → session_new() → on_hello() → admit() → welcome()`
   );
+  await present(1, 2);
+}
 
-  // Make sure C is connected too as a second sensor
-  if (state.clientStates[3] !== 'active') {
-    await simAccept(3, 6);
-    await simHandshake(3, 6, 'sensor_service', 'sensor_002', ['config.update']);
-    await wait(500/speed);
-  }
-
-  await simRoute(2, 'target', '{target:sensor_service}', [
-    { cid: 1, matchReason: 'service_type match' },
-    { cid: 3, matchReason: 'service_type match' },
-  ]);
+async function scenarioService() {
+  await present(1, 2, 3);
+  narrate(
+    `2. Send to a service`,
+    `<b>B</b> sends to <code>sensor_service</code>. Two clients have that service name, <b>A</b> and <b>C</b>, and both get the message. With <code>"deliver": "one"</code> they would take turns.`,
+    `on_send() → router_send() → session_send()`
+  );
+  await route(2, 'target', 'sensor_service', 'services["sensor_service"]: 2 clients', [[1, 'service matches'], [3, 'service matches']]);
 }
 
 async function scenarioInstance() {
+  await present(1, 2);
   narrate(
-    `Scenario 3 — Target routing (unicast by instance)`,
-    `Client <b>B</b> publishes a frame with <code>"target":"sensor_001"</code>. Because <code>instance_name</code> is unique, the router stops at the first match — only one recipient.`,
-    `router.c:92-99 — strcmp(target.value, c->instance_name); break;`
+    `3. Send to an instance`,
+    `<b>B</b> sends to <code>sensor_001</code>. Instance names are unique, so exactly one client gets the message.`,
+    `on_send() → router_send() → session_send()`
   );
-
-  await simRoute(2, 'target', '{target:sensor_001}', [
-    { cid: 1, matchReason: 'instance_name match (unique)' },
-  ]);
+  await route(2, 'target', 'sensor_001', 'instances["sensor_001"]: 1 client', [[1, 'instance matches']]);
 }
 
 async function scenarioTopic() {
+  await present(1, 2);
   narrate(
-    `Scenario 4 — Topic pub/sub with wildcard`,
-    `Client <b>A</b> publishes <code>"topic":"sensor.temp"</code>. The router walks each active client's <code>subscriptions_list[]</code> and uses <code>topic_match</code> — exact match OR prefix-before-<code>*</code> match.`,
-    `router.c:101-115 — for each sub: topic_match(sub, topic.value)`
+    `4. Publish`,
+    `<b>A</b> publishes on <code>sensor.temp</code>. The router looks the topic up, then compares it with every pattern that has a wildcard. <b>B</b> has subscribed to <code>sensor.*</code>. The broker adds <code>"from": "sensor_001"</code>, which A cannot forge.`,
+    `on_publish() → router_publish() → topic_match() → session_send()`
   );
+  await route(1, 'topic', 'sensor.temp', '"sensor.temp" matches "sensor.*"', [[2, '"sensor.*" matches']]);
+}
 
-  await simRoute(1, 'topic', '{topic:sensor.temp}', [
-    { cid: 2, matchReason: 'sub "sensor.*" prefix-matches' },
-  ]);
+async function scenarioCall() {
+  await present(1, 2);
+  narrate(
+    `5. Request and reply`,
+    `<b>B</b> asks <b>A</b> for a reading. The broker replaces the id with one of its own and starts a timer. If A crashes or does not answer in time, B gets an error instead, so it never waits in vain.`,
+    `rpc_request() → router_pick() → call_new() → rpc_reply()`
+  );
+  await receive(2, 'call', 'read? id 7');
+  await step('row-router', 'call 1042 for sensor_001, 5 s to answer');
+  log(`call 1042, asked: sensor_001  rpc_request()`, 'info');
+  await enqueue([[1, 'instance matches']]);
+  await flush(1, 'call', 'read? id 1042');
+  await wait(500 / speed);
+  await receive(1, 'call', '21.5, id 1042');
+  await step('row-router', 'sensor_001 was asked, so it may answer');
+  log(`call 1042 is over, back to id 7  rpc_reply()`, 'info');
+  await enqueue([[2, 'the caller']]);
+  await flush(2, 'call', '21.5, id 7');
+  rest('row-router', 'row-poll');
 }
 
 async function scenarioQueueFull() {
+  await present(1, 2);
   narrate(
-    `Scenario 6 — TX queue full (tail-drop)`,
-    `Client <b>A</b> publishes faster than client <b>B</b> can drain. When B's circular queue (max 1000) saturates, <code>enqueue_message</code> returns -1 and the new frame is dropped. <i>Existing</i> queued frames are preserved — tail-drop, not head-drop.`,
-    `router.c:31-38 — if (next == queue_start_idx) → drop`
+    `6. A slow receiver`,
+    `<b>B</b> does not read, and its queue has reached the limit of 1000 messages or 8 MiB. Now the policy that B chose in its hello applies. With <code>drop_new</code> the message is lost. With <code>block</code> the broker would stop reading from <b>A</b> until B has caught up.`,
+    `session_send() → make_room()`
   );
-
-  // Pretend B is slow — pre-load its queue near the cap
-  const bSlot = state.active.find(x => x && x.cid === 2);
-  if (!bSlot) {
-    log('Run earlier scenarios first to set up clients', 'err');
-    return;
-  }
-  bSlot.queue = QUEUE_BAR_MAX;
+  const b = session(2);
+  b.queue = QUEUE_BAR_MAX;
   setQueueBar(2, QUEUE_BAR_MAX);
-  log(`(simulating: client B has ${QUEUE_BAR_MAX} messages backed up)`, 'muted');
-  await wait(500/speed);
+  log(`dash_main has not read anything for a while`, 'warn');
+  await wait(600 / speed);
+  await route(1, 'topic', 'sensor.temp', '"sensor.temp" matches "sensor.*"', [[2, '"sensor.*" matches']]);
+  await wait(400 / speed);
+  b.queue = 0;
+  setQueueBar(2, 0);
+  log(`dash_main reads again, its queue is empty`, 'muted');
+}
 
-  // Try to enqueue — gets dropped
-  await simRoute(1, 'topic', '{topic:sensor.temp}', [
-    { cid: 2, matchReason: 'sub "sensor.*" matches', willDrop: true },
-  ]);
+async function scenarioDurable() {
+  narrate(
+    `7. A durable client`,
+    `<b>C</b> says <code>"durable": true</code> in its hello. Now its subscription and its queue stay when it restarts, and a journal on disk keeps them even if the broker restarts as well.`,
+    `session_close() → go_offline() → session_send() → write_journal()`
+  );
+  if (state.clientStates[3] === 'active') {
+    state.active[state.active.indexOf(session(3))] = null;
+    state.clientStates[3] = 'disconnected';
+    setClientUI(3, { dom: 'disconnected', tag: 'idle', label: 'DISCONNECTED', meta: EMPTY_META });
+    rebuildSlots();
+    redrawWires();
+  }
+  await present(1, 2);
+  await connect(3);
+  await hello(3, ...PEOPLE[3], true);
+  await wait(900 / speed);
+  state.clientStates[3] = 'pending';
+  setClientUI(3, { dom: 'disconnected', tag: 'pending', label: 'AWAY' });
+  redrawWires();
+  log(`sensor_002 is gone, its queue stays  go_offline()`, 'warn');
+  await wait(900 / speed);
 
-  // Drain a bit to recover
-  await wait(400/speed);
-  bSlot.queue = 2;
-  setQueueBar(2, 2);
-  log(`(consumer drained — queue back below capacity)`, 'muted');
+  await receive(2, 'topic', 'config.update');
+  await step('row-router', 'topics["config.update"]: 2 clients');
+  log(`topics["config.update"]: 2 clients  router_publish()`, 'info');
+  await enqueue([[1, 'subscribed'], [3, 'away, so it waits']]);
+  rest('row-router');
+  await step('row-journal', 'PUSH for sensor_002');
+  log(`on disk before anyone hears about it  write_journal()`, 'info');
+  rest('row-journal');
+  await flush(1, 'topic', 'config.update');
+  await wait(900 / speed);
+
+  narrate(
+    `7. A durable client`,
+    `<b>C</b> is back. It gets what it has missed, with a number, and confirms it. Only then is the message removed. If C crashed before confirming, it would get the message again.`,
+    `on_hello() → session_adopt() → session_flush() → session_ack()`
+  );
+  await connect(3);
+  await hello(3, ...PEOPLE[3], true);
+  await flush(3, 'topic', 'config.update, seq 1');
+  await receive(3, 'ack', 'ack 1');
+  await step('row-journal', 'POP for sensor_002');
+  log(`sensor_002 has confirmed 1  session_ack()`, 'ok');
+  rest('row-journal', 'row-poll');
 }
 
 async function scenarioFull() {
-  await scenarioConnect();
-  await wait(700/speed);
-  await scenarioTarget();
-  await wait(700/speed);
-  await scenarioInstance();
-  await wait(700/speed);
-  await scenarioTopic();
-  await wait(700/speed);
-  await scenarioQueueFull();
-
-  narrate(
-    `Demo complete`,
-    `You've seen the full lifecycle of a message — from a 4-byte length-prefixed frame entering the controller, through JSMN parsing, the router's target/topic decision tree, the per-client circular TX queue, and finally <code>writev()</code> back out to the wire.`,
-    `Read FLOW.md for the line-by-line narrative; explore the source under src/.`
-  );
+  const all = [scenarioConnect, scenarioService, scenarioInstance, scenarioTopic, scenarioCall, scenarioQueueFull, scenarioDurable];
+  for (const scenario of all) {
+    await scenario();
+    await wait(900 / speed);
+  }
+  narrate(`That was all of it`, `<code>FLOW.md</code> goes into the details, and <code>docs/PROTOCOL.md</code> describes every field.`);
 }
 
 const SCENARIOS = {
-  full: scenarioFull,
+  'full': scenarioFull,
+  'connect': scenarioConnect,
+  'service': scenarioService,
+  'instance': scenarioInstance,
+  'topic': scenarioTopic,
+  'call': scenarioCall,
+  'full-queue': scenarioQueueFull,
+  'durable': scenarioDurable,
 };
 
 // ── Player controls ──────────────────────────────────────────────────────
@@ -1033,14 +1016,8 @@ document.querySelectorAll('#scenarios li').forEach(li => {
 
 $('playBtn').addEventListener('click', play);
 $('pauseBtn').addEventListener('click', () => {
-  if (isPaused) {
-    isPaused = false;
-    $('pauseBtn').textContent = '❚❚ Pause';
-    if (resumeResolve) { resumeResolve(); resumeResolve = null; }
-  } else {
-    isPaused = true;
-    $('pauseBtn').textContent = '▶ Resume';
-  }
+  isPaused = !isPaused;
+  $('pauseBtn').textContent = isPaused ? '▶ Resume' : '❚❚ Pause';
 });
 $('resetBtn').addEventListener('click', resetAll);
 $('speed').addEventListener('input', e => {
@@ -1049,51 +1026,39 @@ $('speed').addEventListener('input', e => {
 });
 
 async function play() {
-  if (runningCancel) runningCancel.cancelled = true;
-  await wait(50);
-  resetAll(false);
+  resetAll();
   $('playBtn').disabled = true;
   $('pauseBtn').disabled = false;
-  runningCancel = { cancelled: false };
-  document.querySelectorAll('#scenarios li').forEach(x => x.classList.remove('running'));
-  document.querySelector(`#scenarios li[data-id="${currentScenarioId}"]`).classList.add('running');
+  await SCENARIOS[currentScenarioId]();
+  ready();
+}
 
-  try {
-    await SCENARIOS[currentScenarioId]();
-  } catch (e) {
-    console.error(e);
-  }
+function ready() {
+  isPaused = false;
   $('playBtn').disabled = false;
   $('pauseBtn').disabled = true;
   $('pauseBtn').textContent = '❚❚ Pause';
-  isPaused = false;
 }
 
-function resetAll(clearLog=true) {
-  if (runningCancel) runningCancel.cancelled = true;
+function resetAll() {
+  run++;
+  ready();
   state = freshState();
+  scene.querySelectorAll('.pkt').forEach(p => p.remove());
   for (const cid of [1,2,3]) {
-    setClientUI(cid, { dom: 'disconnected', tag: 'idle', label: 'DISCONNECTED',
-      meta: 'service: <i>—</i><br>instance: <i>—</i><br>subs: <i>—</i>' });
+    setClientUI(cid, { dom: 'disconnected', tag: 'idle', label: 'DISCONNECTED', meta: EMPTY_META });
     setQueueBar(cid, 0);
   }
   rebuildSlots();
   redrawWires();
-  setRowText('row-poll', `idle (5s timeout)`);
-  setRowText('row-router', `idle`);
-  setRowText('row-jsmn', `idle (zero-alloc tokenizer)`);
-  setRowText('row-tx', `idle`);
-  if (clearLog) $('log').innerHTML = '';
-  // remove any stray packets
-  scene.querySelectorAll('.pkt').forEach(p => p.remove());
+  rest('row-poll', 'row-router', 'row-parser', 'row-journal', 'row-tx');
+  $('log').innerHTML = '';
 }
 
 // initial render
 rebuildSlots();
 setTimeout(redrawWires, 50);
-log('Controller ready (LOG_INFO)', 'info');
-log('Listening on /run/ipc_controller.sock', 'info');
-log('Pollset: 1 fd (server), timeout=5000ms', 'muted');
+log('listening on /run/ipc_controller.sock', 'info');
 </script>
 </body>
 </html>
