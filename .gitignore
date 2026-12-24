@@ -1,5 +1,3 @@
-.build
-**/build/
-**/.build/
-
-graphify-out/cache
+/build*/
+__pycache__/
+*.pyc

@@ -1,88 +1,65 @@
-cmake_minimum_required(VERSION 3.10)
-project(ipc_controller C)
+cmake_minimum_required(VERSION 3.13)
+project(ipc_controller VERSION 2.0.0 LANGUAGES C)
 
-# Set C standard
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+    set(CMAKE_BUILD_TYPE RelWithDebInfo CACHE STRING "Build type" FORCE)
+endif()
+
+option(IPC_WERROR "Treat warnings as errors" OFF)
+set(IPC_SANITIZE "" CACHE STRING "Sanitizers to build with, e.g. address,undefined")
+
 set(CMAKE_C_STANDARD 11)
-set(CMAKE_C_STANDARD_REQUIRED True)
+set(CMAKE_C_STANDARD_REQUIRED ON)
+set(CMAKE_C_EXTENSIONS OFF)
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+set(CMAKE_LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/lib)
+set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/lib)
 
-# Compile options
-add_compile_options(-Wall -Wextra -O2 -g -fPIC)
+include(GNUInstallDirs)
 
-# Output directories matching the Makefile structure
-set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/exports)
-set(CMAKE_LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/exports/lib)
-set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/exports/lib)
+add_compile_definitions(_GNU_SOURCE)
+add_compile_options(-Wall -Wextra -Wshadow -Wpointer-arith -Wstrict-prototypes
+                    -Wmissing-prototypes -Wformat=2 -Wvla -fstack-protector-strong)
+if(IPC_WERROR)
+    add_compile_options(-Werror)
+endif()
+if(IPC_SANITIZE)
+    add_compile_options(-fsanitize=${IPC_SANITIZE} -fno-omit-frame-pointer -fno-sanitize-recover=all)
+    add_link_options(-fsanitize=${IPC_SANITIZE})
+elseif(NOT CMAKE_BUILD_TYPE STREQUAL "Debug")
+    add_compile_definitions(_FORTIFY_SOURCE=2)
+endif()
+add_link_options(-Wl,-z,relro -Wl,-z,now)
 
-# Include directories
-include_directories(src/include)
+add_library(ipc_common STATIC
+    src/common/logger.c
+    src/common/map.c
+    src/common/util.c
+    src/message/json.c
+    src/message/message.c
+    src/message/topic.c)
+target_include_directories(ipc_common PUBLIC src/include)
+target_compile_options(ipc_common PRIVATE -fvisibility=hidden)
 
-# RPATH settings to ensure the executable can find the shared libraries in the ./lib directory
-set(CMAKE_BUILD_RPATH_USE_ORIGIN TRUE)
-set(CMAKE_SKIP_BUILD_RPATH FALSE)
-set(CMAKE_BUILD_WITH_INSTALL_RPATH FALSE)
-set(CMAKE_INSTALL_RPATH_USE_LINK_PATH FALSE)
-
-# -----------------------------------------------------------------------------
-# Shared Libraries
-# -----------------------------------------------------------------------------
-
-# 1. Logger
-add_library(ipc_logger SHARED src/common/logger.c)
-
-# 2. Message
-add_library(ipc_message SHARED src/message/message.c)
-target_link_libraries(ipc_message ipc_logger)
-
-# 3. Event Loop
-add_library(ipc_eventloop SHARED src/core/event_loop.c)
-target_link_libraries(ipc_eventloop ipc_logger)
-
-# 4. Router
-# Note: Router has a circular dependency with Proto (ipc_controller).
-# We allow undefined symbols so they can refer to each other's symbols
-# which will be resolved at runtime by the loader.
-add_library(ipc_router SHARED src/router/router.c)
-target_link_options(ipc_router PRIVATE "-Wl,--allow-shlib-undefined")
-target_link_libraries(ipc_router ipc_logger ipc_message)
-
-# 5. Proto (IPC Controller Logic)
-add_library(ipc_proto SHARED src/ipc/ipc_controller.c)
-target_link_options(ipc_proto PRIVATE "-Wl,--allow-shlib-undefined")
-target_link_libraries(ipc_proto ipc_logger ipc_message ipc_router)
-
-# -----------------------------------------------------------------------------
-# Main Executable
-# -----------------------------------------------------------------------------
+# Everything of the broker except main(), so that tests can link it.
+add_library(ipc_core STATIC
+    src/config/config.c
+    src/core/daemon.c
+    src/core/event_loop.c
+    src/ipc/control.c
+    src/ipc/ipc_controller.c
+    src/ipc/rpc.c
+    src/ipc/session.c
+    src/router/router.c
+    src/security/acl.c
+    src/storage/storage.c)
+target_link_libraries(ipc_core PUBLIC ipc_common)
 
 add_executable(ipc_controller src/main.c)
+target_link_libraries(ipc_controller PRIVATE ipc_core)
 
-# Link all shared libraries
-target_link_libraries(ipc_controller 
-    ipc_proto 
-    ipc_router 
-    ipc_eventloop 
-    ipc_message 
-    ipc_logger
-)
+# ---------------------------------------------------------------- installation
 
-# -----------------------------------------------------------------------------
-# RPATH Configuration
-# -----------------------------------------------------------------------------
-
-# Set RPATH to look for libraries in the ./lib directory relative to the binary
-# $ORIGIN resolves to the directory containing the executable.
-set_target_properties(ipc_controller PROPERTIES
-    BUILD_RPATH "$ORIGIN/lib"
-    INSTALL_RPATH "$ORIGIN/lib"
-)
-
-set_target_properties(
-    ipc_logger
-    ipc_message
-    ipc_eventloop
-    ipc_router
-    ipc_proto
-PROPERTIES
-    BUILD_RPATH "$ORIGIN"
-    INSTALL_RPATH "$ORIGIN"
-)
+install(TARGETS ipc_controller RUNTIME DESTINATION ${CMAKE_INSTALL_SBINDIR})
+install(FILES config/ipc_controller.conf DESTINATION ${CMAKE_INSTALL_DOCDIR}/examples)
