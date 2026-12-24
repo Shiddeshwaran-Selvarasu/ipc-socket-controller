@@ -5,6 +5,8 @@ if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
     set(CMAKE_BUILD_TYPE RelWithDebInfo CACHE STRING "Build type" FORCE)
 endif()
 
+option(IPC_BUILD_TESTS "Build the unit tests and the benchmark" ON)
+option(IPC_BUILD_FUZZERS "Build the libFuzzer targets (needs clang)" OFF)
 option(IPC_WERROR "Treat warnings as errors" OFF)
 set(IPC_SANITIZE "" CACHE STRING "Sanitizers to build with, e.g. address,undefined")
 
@@ -79,6 +81,15 @@ target_link_libraries(ipc_client_static PUBLIC ipc_common)
 
 add_executable(ipcctl tools/ipcctl.c)
 target_link_libraries(ipcctl PRIVATE ipc_client_static)
+
+if(IPC_BUILD_TESTS)
+    enable_testing()
+    add_subdirectory(tests)
+endif()
+
+if(IPC_BUILD_FUZZERS)
+    add_subdirectory(tests/fuzz)
+endif()
 
 # ---------------------------------------------------------------- installation
 
