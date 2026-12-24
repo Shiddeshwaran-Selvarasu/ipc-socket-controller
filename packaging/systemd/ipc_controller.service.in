@@ -1,0 +1,30 @@
+[Unit]
+Description=IPC socket controller
+Documentation=https://github.com/Shiddeshwaran-Selvarasu/ipc-socket-controller
+Requires=ipc_controller.socket
+After=ipc_controller.socket
+
+[Service]
+Type=notify
+ExecStart=@CMAKE_INSTALL_FULL_SBINDIR@/ipc_controller --state-dir=/var/lib/ipc_controller
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+WatchdogSec=30s
+StateDirectory=ipc_controller
+LimitNOFILE=65536
+
+DynamicUser=yes
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateDevices=yes
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+RestrictNamespaces=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+
+[Install]
+Also=ipc_controller.socket
+WantedBy=multi-user.target

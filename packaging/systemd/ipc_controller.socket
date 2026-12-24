@@ -1,0 +1,9 @@
+[Unit]
+Description=IPC socket controller socket
+
+[Socket]
+ListenStream=/run/ipc_controller.sock
+SocketMode=0660
+
+[Install]
+WantedBy=sockets.target

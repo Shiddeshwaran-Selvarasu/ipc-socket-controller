@@ -94,6 +94,7 @@ endif()
 # ---------------------------------------------------------------- installation
 
 configure_file(tools/ipc_client.pc.in ipc_client.pc @ONLY)
+configure_file(packaging/systemd/ipc_controller.service.in ipc_controller.service @ONLY)
 
 install(TARGETS ipc_controller RUNTIME DESTINATION ${CMAKE_INSTALL_SBINDIR})
 install(TARGETS ipcctl RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
@@ -101,3 +102,5 @@ install(TARGETS ipc_client LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR})
 install(FILES include/ipc_client.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
 install(FILES ${CMAKE_BINARY_DIR}/ipc_client.pc DESTINATION ${CMAKE_INSTALL_LIBDIR}/pkgconfig)
 install(FILES config/ipc_controller.conf DESTINATION ${CMAKE_INSTALL_DOCDIR}/examples)
+install(FILES ${CMAKE_BINARY_DIR}/ipc_controller.service packaging/systemd/ipc_controller.socket
+        DESTINATION lib/systemd/system)
