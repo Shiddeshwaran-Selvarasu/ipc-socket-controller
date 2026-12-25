@@ -1,6 +1,6 @@
 # Changelog
 
-## 2.0.0
+## 2.0.0-beta.1 (25 December 2026)
 
 A rewrite of the broker with a new protocol version. Clients written for version 1
 keep working, apart from the changes listed below.

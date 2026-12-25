@@ -44,7 +44,8 @@ sensor.hall.temp 21.5
 
 ## Quick start
 
-You need Linux, CMake 3.13 and a C compiler.
+You need Linux, CMake 3.13 and a C compiler. Programs that run on any Linux for x86-64,
+ARM64 and ARMv7 are in the [releases](../../releases).
 
 ```bash
 make                                         # builds into ./build

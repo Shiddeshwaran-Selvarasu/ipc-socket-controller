@@ -8,7 +8,7 @@
 
 #pragma once
 
-#define IPC_VERSION "2.0.0"
+#define IPC_VERSION "2.0.0-beta.1"
 #define IPC_PROTOCOL_VERSION 2
 
 #define IPC_SOCKET_PATH "/run/ipc_controller.sock"
