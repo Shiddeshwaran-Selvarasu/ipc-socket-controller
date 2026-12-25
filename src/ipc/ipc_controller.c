@@ -1043,8 +1043,11 @@ void controller_free(controller_t *c)
 
     if (c->loop) {
         c->stopping = true; /* no more announcements */
-        list_each_safe(s, next, &c->sessions, session_t, link)
+        list_each_safe(s, next, &c->sessions, session_t, link) {
+            if (!s->doom_reason)
+                s->doom_reason = "the broker stops";
             session_close(s);
+        }
         list_each_safe(s, next, &c->sessions, session_t, link)
             session_close(s); /* durable ones went offline the first time */
         bury_closed(c);

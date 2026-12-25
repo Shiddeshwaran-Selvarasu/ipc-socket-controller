@@ -134,6 +134,7 @@ class BrokerTest(unittest.TestCase):
         shutil.rmtree(self.dir)
         self.assertNotIn("Sanitizer", log, log)
         self.assertNotIn("runtime error", log, log)
+        self.assertNotIn("(null)", log, log)
         self.assertIn(status, (0, None), log)
 
     def command(self, *options):
